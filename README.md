@@ -21,14 +21,14 @@ It complements the [official Figma MCP server](https://developers.figma.com/docs
 
 ```mermaid
 flowchart LR
-    A["MCP client<br/>Claude Code · Cursor · Codex · …"] -- "MCP (stdio or HTTP /mcp)" --> S
-    subgraph S["figma-mcp-companion (Python, one process)"]
-      T["MCP tools"] --> Q["Job queue<br/>ops · read · screenshot"]
-      B["HTTP bridge<br/>127.0.0.1:8400/api"] --- Q
+    A[MCP client: Claude Code, Cursor, Codex] -->|MCP over stdio or HTTP| T
+    subgraph S[figma-mcp-companion server]
+        T[MCP tools] --> Q[Job queue]
+        B[HTTP bridge on port 8400] --- Q
     end
-    P["Plugin UI (iframe)<br/>polls every 1.5 s"] -- "Bearer token" --> B
-    P <--> C["Plugin code<br/>(Figma Plugin API)"]
-    C <--> D[("Open Figma document")]
+    P[Plugin UI in Figma Desktop] -->|polls every 1.5 s with bearer token| B
+    P <--> C[Plugin code, Figma Plugin API]
+    C <--> D[(Open Figma document)]
 ```
 
 1. The agent calls `enqueue_ops` with a batch of operations. The server validates them (Pydantic schema) and returns a job ID immediately.

@@ -21,14 +21,14 @@ Figma Companion MCP — это небольшой локальный MCP-сер�
 
 ```mermaid
 flowchart LR
-    A["MCP-клиент<br/>Claude Code · Cursor · Codex · …"] -- "MCP (stdio или HTTP /mcp)" --> S
-    subgraph S["figma-mcp-companion (Python, один процесс)"]
-      T["MCP-инструменты"] --> Q["Очередь<br/>ops · чтение · скриншоты"]
-      B["HTTP-мост<br/>127.0.0.1:8400/api"] --- Q
+    A[MCP-клиент: Claude Code, Cursor, Codex] -->|MCP через stdio или HTTP| T
+    subgraph S[Сервер figma-mcp-companion]
+        T[MCP-инструменты] --> Q[Очередь задач]
+        B[HTTP-мост на порту 8400] --- Q
     end
-    P["UI плагина (iframe)<br/>опрос раз в 1,5 с"] -- "Bearer-токен" --> B
-    P <--> C["Код плагина<br/>(Figma Plugin API)"]
-    C <--> D[("Открытый документ Figma")]
+    P[UI плагина в Figma Desktop] -->|опрос раз в 1,5 с с bearer-токеном| B
+    P <--> C[Код плагина, Figma Plugin API]
+    C <--> D[(Открытый документ Figma)]
 ```
 
 1. Агент вызывает `enqueue_ops` с пачкой операций. Сервер проверяет их по схеме (Pydantic) и сразу возвращает ID задачи.
