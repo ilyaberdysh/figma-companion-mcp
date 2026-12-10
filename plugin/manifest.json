@@ -1,0 +1,14 @@
+{
+  "name": "Figma Companion MCP",
+  "id": "figma-mcp-companion-dev",
+  "api": "1.0.0",
+  "main": "dist/code.js",
+  "ui": "dist/ui.html",
+  "editorType": ["figma", "dev"],
+  "capabilities": ["inspect"],
+  "networkAccess": {
+    "allowedDomains": ["http://localhost:8400"],
+    "reasoning": "Communicates with the local MCP bridge server to receive design operations from your AI agent.",
+    "devAllowedDomains": ["http://localhost:8400"]
+  }
+}
