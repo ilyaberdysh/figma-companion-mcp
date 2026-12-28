@@ -23,6 +23,10 @@
 
   // src/code.ts
   figma.showUI(__html__, { width: 320, height: 420 });
+  var FIGJAM_ONLY_OPS = ["CREATE_STICKY", "CREATE_SHAPE_WITH_TEXT"];
+  function isFigJam() {
+    return figma.editorType === "figjam";
+  }
   var FONT_LOAD_TIMEOUT_MS = 1e4;
   function loadFontWithTimeout(fontName, timeoutMs = FONT_LOAD_TIMEOUT_MS) {
     return Promise.race([
@@ -86,6 +90,85 @@
     };
     node.effects = [effect];
   }
+  function getTextSublayer(node) {
+    if (!isFigJam()) return null;
+    if (node.type === "STICKY" || node.type === "SHAPE_WITH_TEXT" || node.type === "CONNECTOR") {
+      return node.text;
+    }
+    return null;
+  }
+  function applySublayerText(sublayer, op) {
+    return __async(this, null, function* () {
+      if (op.text !== void 0 || op.fontFamily || op.fontWeight || op.fontSize) {
+        var length = sublayer.characters.length;
+        var fonts = length > 0 ? sublayer.getRangeAllFontNames(0, length) : [sublayer.fontName];
+        var font = {
+          family: op.fontFamily || fonts[0].family,
+          style: op.fontWeight || fonts[0].style
+        };
+        for (var i = 0; i < fonts.length; i++) yield loadFontWithTimeout(fonts[i]);
+        yield loadFontWithTimeout(font);
+        sublayer.fontName = font;
+        if (op.text !== void 0) sublayer.characters = op.text;
+        if (op.fontSize) sublayer.fontSize = op.fontSize;
+      }
+      applyFills(sublayer, op.textFills);
+    });
+  }
+  function fillNewTextNode(node, op) {
+    return __async(this, null, function* () {
+      try {
+        yield applySublayerText(node.text, op);
+      } catch (err) {
+        node.remove();
+        throw err;
+      }
+    });
+  }
+  function assertUpdateSupportedInFigJam(target, op) {
+    var hasText = target.type === "TEXT" || getTextSublayer(target) !== null;
+    var unsupported = [];
+    function check(field, supported) {
+      if (op[field] !== void 0 && !supported) unsupported.push(field);
+    }
+    check("x", "x" in target);
+    check("y", "y" in target);
+    check("w", "resize" in target);
+    check("h", "resize" in target);
+    check("fills", "fills" in target);
+    check("imageBase64", "fills" in target);
+    check("stroke", "strokes" in target);
+    check("opacity", "opacity" in target);
+    check("cornerRadius", "cornerRadius" in target && target.type !== "SHAPE_WITH_TEXT");
+    check("visible", "visible" in target);
+    check("layoutSizingHorizontal", "layoutSizingHorizontal" in target);
+    check("layoutSizingVertical", "layoutSizingVertical" in target);
+    check("text", hasText);
+    check("fontSize", hasText);
+    check("fontFamily", hasText);
+    check("fontWeight", hasText);
+    if (unsupported.length > 0) {
+      throw new Error("FigJam does not support changing " + unsupported.join(", ") + " on a " + target.type + " node");
+    }
+  }
+  function getNodeOrThrow(op) {
+    var found = op.nodeId ? figma.getNodeById(op.nodeId) : null;
+    if (!found) throw new Error("Node '" + op.nodeId + "' not found");
+    return found;
+  }
+  function assertSection(node, ref) {
+    if (!node) throw new Error("Section '" + ref + "' not found");
+    if (node.type !== "SECTION") {
+      throw new Error("Node '" + ref + "' is a " + node.type + ", not a SECTION");
+    }
+    return node;
+  }
+  function resizeSection(section, w, h) {
+    section.resizeWithoutConstraints(
+      w !== void 0 ? w : section.width,
+      h !== void 0 ? h : section.height
+    );
+  }
   function resolveParent(op, tempIdMap) {
     if (op.parentNodeId) {
       var found = figma.getNodeById(op.parentNodeId);
@@ -102,10 +185,27 @@
     }
     return figma.currentPage;
   }
+  function reportOpError(jobId, index, op, err) {
+    figma.ui.postMessage({
+      type: "job-error",
+      jobId,
+      error: "Op " + index + " (" + op.op + ", tempId=" + op.tempId + ")" + (isFigJam() ? " in FigJam: " : ": ") + (err.message || err)
+    });
+  }
   function executeOps(jobId, ops) {
     return __async(this, null, function* () {
       var tempIdMap = /* @__PURE__ */ new Map();
       var resultMap = {};
+      if (!isFigJam()) {
+        for (var k = 0; k < ops.length; k++) {
+          if (FIGJAM_ONLY_OPS.indexOf(ops[k].op) !== -1) {
+            reportOpError(jobId, k, ops[k], new Error(
+              ops[k].op + " works only in FigJam, and this is a Figma design file. Nothing was changed. Open a FigJam board and run the plugin there."
+            ));
+            return;
+          }
+        }
+      }
       for (var i = 0; i < ops.length; i++) {
         var op = ops[i];
         try {
@@ -113,6 +213,7 @@
             if (!op.nodeId) throw new Error("UPDATE_NODE requires nodeId");
             var target = figma.getNodeById(op.nodeId);
             if (!target) throw new Error("Node '" + op.nodeId + "' not found");
+            if (isFigJam()) assertUpdateSupportedInFigJam(target, op);
             if (op.name !== void 0) target.name = op.name;
             if (op.x !== void 0 && "x" in target) target.x = op.x;
             if (op.y !== void 0 && "y" in target) target.y = op.y;
@@ -155,6 +256,8 @@
               textTarget2.fontName = { family: family2, style: style2 };
               if (op.fontSize) textTarget2.fontSize = op.fontSize;
             }
+            var sublayer = getTextSublayer(target);
+            if (sublayer) yield applySublayerText(sublayer, op);
             resultMap[op.tempId] = target.id;
             continue;
           }
@@ -175,10 +278,43 @@
               throw new Error("Node '" + op.nodeId + "' not found or cannot be duplicated");
             }
             var duplicate = source.clone();
+            if (isFigJam() && source.parent && source.parent.type === "SECTION") {
+              source.parent.appendChild(duplicate);
+            }
             if (op.name !== void 0) duplicate.name = op.name;
             duplicate.x = op.x !== void 0 ? op.x : source.x + 40;
             duplicate.y = op.y !== void 0 ? op.y : source.y + 40;
             resultMap[op.tempId] = duplicate.id;
+            continue;
+          }
+          if (op.op === "RESIZE_SECTION") {
+            var resized = assertSection(getNodeOrThrow(op), op.nodeId);
+            resizeSection(resized, op.w, op.h);
+            resultMap[op.tempId] = resized.id;
+            continue;
+          }
+          if (op.op === "MOVE_TO_SECTION") {
+            var moved = getNodeOrThrow(op);
+            if (moved.type === "PAGE" || moved.type === "DOCUMENT") {
+              throw new Error("A " + moved.type + " cannot be moved into a section");
+            }
+            var section = op.parentNodeId ? assertSection(figma.getNodeById(op.parentNodeId), op.parentNodeId) : assertSection(tempIdMap.get(op.parentTempId || ""), op.parentTempId);
+            var movedNode = moved;
+            var from = movedNode.absoluteTransform;
+            var to = section.absoluteTransform;
+            section.appendChild(movedNode);
+            movedNode.x = op.x !== void 0 ? op.x : from[0][2] - to[0][2];
+            movedNode.y = op.y !== void 0 ? op.y : from[1][2] - to[1][2];
+            resultMap[op.tempId] = movedNode.id;
+            continue;
+          }
+          if (op.op === "SET_LOCKED") {
+            var lockTarget = getNodeOrThrow(op);
+            if (!("locked" in lockTarget)) {
+              throw new Error("A " + lockTarget.type + " node cannot be locked");
+            }
+            lockTarget.locked = op.locked === true;
+            resultMap[op.tempId] = lockTarget.id;
             continue;
           }
           var node;
@@ -256,6 +392,39 @@
               node = textNode;
               break;
             }
+            case "CREATE_STICKY": {
+              var sticky = figma.createSticky();
+              if (op.isWideWidth !== void 0) sticky.isWideWidth = op.isWideWidth;
+              if (op.authorVisible !== void 0) sticky.authorVisible = op.authorVisible;
+              if (op.opacity !== void 0) sticky.opacity = op.opacity;
+              applyFills(sticky, op.fills);
+              yield fillNewTextNode(sticky, op);
+              node = sticky;
+              break;
+            }
+            case "CREATE_SHAPE_WITH_TEXT": {
+              var shape = figma.createShapeWithText();
+              if (op.shapeType) shape.shapeType = op.shapeType;
+              if (op.w !== void 0 || op.h !== void 0) {
+                shape.resize(
+                  op.w !== void 0 ? op.w : shape.width,
+                  op.h !== void 0 ? op.h : shape.height
+                );
+              }
+              if (op.opacity !== void 0) shape.opacity = op.opacity;
+              applyFills(shape, op.fills);
+              applyStroke(shape, op.stroke);
+              yield fillNewTextNode(shape, op);
+              node = shape;
+              break;
+            }
+            case "CREATE_SECTION": {
+              var newSection = figma.createSection();
+              if (op.w !== void 0 || op.h !== void 0) resizeSection(newSection, op.w, op.h);
+              applyFills(newSection, op.fills);
+              node = newSection;
+              break;
+            }
             default:
               throw new Error("Unknown op type: " + op.op);
           }
@@ -263,6 +432,10 @@
           node.x = op.x || 0;
           node.y = op.y || 0;
           parent.appendChild(node);
+          if (isFigJam() && parent.type === "SECTION") {
+            node.x = op.x || 0;
+            node.y = op.y || 0;
+          }
           if (op.layoutSizingHorizontal || op.layoutSizingVertical) {
             if (op.layoutSizingHorizontal && "layoutSizingHorizontal" in node) {
               node.layoutSizingHorizontal = op.layoutSizingHorizontal;
@@ -277,11 +450,7 @@
           tempIdMap.set(op.tempId, node);
           resultMap[op.tempId] = node.id;
         } catch (err) {
-          figma.ui.postMessage({
-            type: "job-error",
-            jobId,
-            error: "Op " + i + " (" + op.op + ", tempId=" + op.tempId + "): " + (err.message || err)
-          });
+          reportOpError(jobId, i, op, err);
           return;
         }
       }
@@ -334,6 +503,15 @@
         data.fontFamily = fn.family;
         data.fontWeight = fn.style;
       }
+    }
+    if (isFigJam()) {
+      var sublayer = getTextSublayer(node);
+      if (sublayer) {
+        data.text = sublayer.characters;
+        if (typeof sublayer.fontSize === "number") data.fontSize = sublayer.fontSize;
+      }
+      if (node.type === "SHAPE_WITH_TEXT") data.shapeType = node.shapeType;
+      if ("locked" in node && node.locked) data.locked = true;
     }
     if ("layoutMode" in node) {
       var lm = node.layoutMode;

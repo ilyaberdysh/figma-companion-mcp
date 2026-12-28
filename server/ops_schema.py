@@ -61,6 +61,33 @@ class DropShadow(BaseModel):
 
 LayoutSizing = Literal["FIXED", "HUG", "FILL"]
 
+ShapeType = Literal[
+    "SQUARE", "ELLIPSE", "ROUNDED_RECTANGLE", "DIAMOND", "TRIANGLE_UP", "TRIANGLE_DOWN",
+    "PARALLELOGRAM_RIGHT", "PARALLELOGRAM_LEFT", "ENG_DATABASE", "ENG_QUEUE", "ENG_FILE",
+    "ENG_FOLDER", "TRAPEZOID", "PREDEFINED_PROCESS", "SHIELD", "DOCUMENT_SINGLE",
+    "DOCUMENT_MULTIPLE", "MANUAL_INPUT", "HEXAGON", "CHEVRON", "PENTAGON", "OCTAGON", "STAR",
+    "PLUS", "ARROW_LEFT", "ARROW_RIGHT", "SUMMING_JUNCTION", "OR", "SPEECH_BUBBLE",
+    "INTERNAL_STORAGE",
+]
+
+
+def parse_font_weight(v: str | int) -> str:
+    if isinstance(v, (int, float)):
+        n = int(v)
+        if n in FONT_WEIGHT_MAP:
+            return FONT_WEIGHT_MAP[n]
+        raise ValueError(
+            f"Invalid numeric fontWeight {n}. "
+            f"Use one of: {', '.join(f'{k} ({v})' for k, v in sorted(FONT_WEIGHT_MAP.items()))}"
+        )
+    if v not in VALID_FONT_WEIGHTS:
+        raise ValueError(
+            f"Invalid fontWeight '{v}'. "
+            f"Use one of: {', '.join(sorted(VALID_FONT_WEIGHTS))} "
+            f"or numeric: {', '.join(str(k) for k in sorted(FONT_WEIGHT_MAP))}"
+        )
+    return v
+
 
 class BaseOp(BaseModel):
     temp_id: str = Field(alias="tempId")
@@ -166,21 +193,7 @@ class CreateTextOp(BaseOp):
     @field_validator("font_weight", mode="before")
     @classmethod
     def normalize_font_weight(cls, v: str | int) -> str:
-        if isinstance(v, (int, float)):
-            n = int(v)
-            if n in FONT_WEIGHT_MAP:
-                return FONT_WEIGHT_MAP[n]
-            raise ValueError(
-                f"Invalid numeric fontWeight {n}. "
-                f"Use one of: {', '.join(f'{k} ({v})' for k, v in sorted(FONT_WEIGHT_MAP.items()))}"
-            )
-        if v not in VALID_FONT_WEIGHTS:
-            raise ValueError(
-                f"Invalid fontWeight '{v}'. "
-                f"Use one of: {', '.join(sorted(VALID_FONT_WEIGHTS))} "
-                f"or numeric: {', '.join(str(k) for k in sorted(FONT_WEIGHT_MAP))}"
-            )
-        return v
+        return parse_font_weight(v)
 
 
 class UpdateNodeOp(BaseModel):
@@ -250,6 +263,95 @@ class DuplicateNodeOp(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class BoardOp(BaseModel):
+    """Base for board ops. Unknown fields are rejected, not silently dropped."""
+    temp_id: str = Field(alias="tempId")
+
+    model_config = {"populate_by_name": True, "extra": "forbid"}
+
+
+class BoardCreateOp(BoardOp):
+    parent_temp_id: str | None = Field(default=None, alias="parentTempId")
+    parent_node_id: str | None = Field(default=None, alias="parentNodeId")
+    name: str | None = None
+    x: float = Field(default=0, ge=-100000, le=100000)
+    y: float = Field(default=0, ge=-100000, le=100000)
+    fills: list[Fill] | None = None
+
+
+class BoardTextOp(BoardCreateOp):
+    text: str = ""
+    text_fills: list[Fill] | None = Field(default=None, alias="textFills")
+    font_size: float | None = Field(default=None, ge=1, le=1000, alias="fontSize")
+    font_family: str | None = Field(default=None, alias="fontFamily")
+    font_weight: str | None = Field(default=None, alias="fontWeight")
+    opacity: float | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("font_weight", mode="before")
+    @classmethod
+    def normalize_font_weight(cls, v: str | int | None) -> str | None:
+        return None if v is None else parse_font_weight(v)
+
+
+class CreateStickyOp(BoardTextOp):
+    """FigJam only. A sticky has a fixed size, so there is no w or h."""
+    op: Literal["CREATE_STICKY"]
+    is_wide_width: bool | None = Field(default=None, alias="isWideWidth")
+    author_visible: bool | None = Field(default=None, alias="authorVisible")
+
+
+class CreateShapeWithTextOp(BoardTextOp):
+    """FigJam only."""
+    op: Literal["CREATE_SHAPE_WITH_TEXT"]
+    shape_type: ShapeType = Field(default="SQUARE", alias="shapeType")
+    w: float | None = Field(default=None, gt=0, le=10000)
+    h: float | None = Field(default=None, gt=0, le=10000)
+    stroke: Stroke | None = None
+
+
+class CreateSectionOp(BoardCreateOp):
+    op: Literal["CREATE_SECTION"]
+    # One section can hold a whole board, so the limit is wider than for other nodes.
+    w: float | None = Field(default=None, gt=0, le=100000)
+    h: float | None = Field(default=None, gt=0, le=100000)
+
+
+class ResizeSectionOp(BoardOp):
+    op: Literal["RESIZE_SECTION"]
+    node_id: str = Field(alias="nodeId")
+    w: float | None = Field(default=None, gt=0, le=100000)
+    h: float | None = Field(default=None, gt=0, le=100000)
+
+    @model_validator(mode="after")
+    def require_size(self) -> "ResizeSectionOp":
+        if self.w is None and self.h is None:
+            raise ValueError("RESIZE_SECTION needs w, h, or both")
+        return self
+
+
+class MoveToSectionOp(BoardOp):
+    op: Literal["MOVE_TO_SECTION"]
+    node_id: str = Field(alias="nodeId")
+    parent_temp_id: str | None = Field(default=None, alias="parentTempId")
+    parent_node_id: str | None = Field(default=None, alias="parentNodeId")
+    x: float | None = Field(default=None, ge=-100000, le=100000)
+    y: float | None = Field(default=None, ge=-100000, le=100000)
+
+    @model_validator(mode="after")
+    def require_section(self) -> "MoveToSectionOp":
+        if not self.parent_temp_id and not self.parent_node_id:
+            raise ValueError(
+                "MOVE_TO_SECTION needs the target section in parentNodeId or parentTempId"
+            )
+        return self
+
+
+class SetLockedOp(BoardOp):
+    op: Literal["SET_LOCKED"]
+    node_id: str = Field(alias="nodeId")
+    locked: bool
+
+
 Op = (
     CreateFrameOp
     | CreateRectangleOp
@@ -258,6 +360,12 @@ Op = (
     | UpdateNodeOp
     | DeleteNodeOp
     | DuplicateNodeOp
+    | CreateStickyOp
+    | CreateShapeWithTextOp
+    | CreateSectionOp
+    | ResizeSectionOp
+    | MoveToSectionOp
+    | SetLockedOp
 )
 
 
@@ -276,8 +384,10 @@ class OpsBatch(BaseModel):
                 raise ValueError(f"Duplicate tempId '{tid}' at op index {i}")
             seen_ids.add(tid)
 
-            # Only check parent refs on create ops (not update/delete)
-            if isinstance(op, (UpdateNodeOp, DeleteNodeOp, DuplicateNodeOp)):
+            # Only check parent refs on ops that have them
+            if isinstance(
+                op, (UpdateNodeOp, DeleteNodeOp, DuplicateNodeOp, ResizeSectionOp, SetLockedOp)
+            ):
                 continue
 
             if op.parent_temp_id and op.parent_node_id:
@@ -302,6 +412,12 @@ _OP_TYPE_MAP: dict[str, type] = {
     "UPDATE_NODE": UpdateNodeOp,
     "DELETE_NODE": DeleteNodeOp,
     "DUPLICATE_NODE": DuplicateNodeOp,
+    "CREATE_STICKY": CreateStickyOp,
+    "CREATE_SHAPE_WITH_TEXT": CreateShapeWithTextOp,
+    "CREATE_SECTION": CreateSectionOp,
+    "RESIZE_SECTION": ResizeSectionOp,
+    "MOVE_TO_SECTION": MoveToSectionOp,
+    "SET_LOCKED": SetLockedOp,
 }
 
 

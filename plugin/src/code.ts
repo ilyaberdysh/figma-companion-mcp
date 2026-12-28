@@ -55,6 +55,17 @@ interface OpData {
   visible?: boolean;
   layoutSizingHorizontal?: "FIXED" | "HUG" | "FILL";
   layoutSizingVertical?: "FIXED" | "HUG" | "FILL";
+  textFills?: FillData[];
+  shapeType?: ShapeWithTextNode["shapeType"];
+  isWideWidth?: boolean;
+  authorVisible?: boolean;
+  locked?: boolean;
+}
+
+const FIGJAM_ONLY_OPS = ["CREATE_STICKY", "CREATE_SHAPE_WITH_TEXT"];
+
+function isFigJam(): boolean {
+  return figma.editorType === "figjam";
 }
 
 const FONT_LOAD_TIMEOUT_MS = 10000;
@@ -88,7 +99,7 @@ function toFigmaFills(fills?: FillData[]): SolidPaint[] | undefined {
   });
 }
 
-function applyFills(node: GeometryMixin, fills?: FillData[]) {
+function applyFills(node: MinimalFillsMixin, fills?: FillData[]) {
   var paints = toFigmaFills(fills);
   if (paints) node.fills = paints;
 }
@@ -107,7 +118,7 @@ function applyImageFill(
   node.fills = [{ type: "IMAGE", imageHash: image.hash, scaleMode: scaleMode }];
 }
 
-function applyStroke(node: GeometryMixin & MinimalStrokesMixin, stroke?: StrokeData) {
+function applyStroke(node: MinimalStrokesMixin, stroke?: StrokeData) {
   if (!stroke) return;
   var paint: SolidPaint = {
     type: "SOLID",
@@ -137,6 +148,92 @@ function applyDropShadow(node: BlendMixin, shadow?: DropShadowData) {
   node.effects = [effect];
 }
 
+// Text of a sticky, shape or connector lives in a sublayer, not in the node itself.
+function getTextSublayer(node: BaseNode): TextSublayerNode | null {
+  if (!isFigJam()) return null;
+  if (node.type === "STICKY" || node.type === "SHAPE_WITH_TEXT" || node.type === "CONNECTOR") {
+    return node.text;
+  }
+  return null;
+}
+
+async function applySublayerText(sublayer: TextSublayerNode, op: OpData): Promise<void> {
+  if (op.text !== undefined || op.fontFamily || op.fontWeight || op.fontSize) {
+    var length = sublayer.characters.length;
+    // Figma requires every font already used in the text to be loaded before an edit.
+    var fonts = length > 0
+      ? sublayer.getRangeAllFontNames(0, length)
+      : [sublayer.fontName as FontName];
+    var font = {
+      family: op.fontFamily || fonts[0].family,
+      style: op.fontWeight || fonts[0].style,
+    };
+    for (var i = 0; i < fonts.length; i++) await loadFontWithTimeout(fonts[i]);
+    await loadFontWithTimeout(font);
+    sublayer.fontName = font;
+    if (op.text !== undefined) sublayer.characters = op.text;
+    if (op.fontSize) sublayer.fontSize = op.fontSize;
+  }
+  applyFills(sublayer, op.textFills);
+}
+
+async function fillNewTextNode(node: StickyNode | ShapeWithTextNode, op: OpData): Promise<void> {
+  try {
+    await applySublayerText(node.text, op);
+  } catch (err) {
+    node.remove();
+    throw err;
+  }
+}
+
+function assertUpdateSupportedInFigJam(target: BaseNode, op: OpData) {
+  var hasText = target.type === "TEXT" || getTextSublayer(target) !== null;
+  var unsupported: string[] = [];
+  function check(field: keyof OpData, supported: boolean) {
+    if (op[field] !== undefined && !supported) unsupported.push(field);
+  }
+  check("x", "x" in target);
+  check("y", "y" in target);
+  check("w", "resize" in target);
+  check("h", "resize" in target);
+  check("fills", "fills" in target);
+  check("imageBase64", "fills" in target);
+  check("stroke", "strokes" in target);
+  check("opacity", "opacity" in target);
+  check("cornerRadius", "cornerRadius" in target && target.type !== "SHAPE_WITH_TEXT");
+  check("visible", "visible" in target);
+  check("layoutSizingHorizontal", "layoutSizingHorizontal" in target);
+  check("layoutSizingVertical", "layoutSizingVertical" in target);
+  check("text", hasText);
+  check("fontSize", hasText);
+  check("fontFamily", hasText);
+  check("fontWeight", hasText);
+  if (unsupported.length > 0) {
+    throw new Error("FigJam does not support changing " + unsupported.join(", ") + " on a " + target.type + " node");
+  }
+}
+
+function getNodeOrThrow(op: OpData): BaseNode {
+  var found = op.nodeId ? figma.getNodeById(op.nodeId) : null;
+  if (!found) throw new Error("Node '" + op.nodeId + "' not found");
+  return found;
+}
+
+function assertSection(node: BaseNode | null | undefined, ref?: string): SectionNode {
+  if (!node) throw new Error("Section '" + ref + "' not found");
+  if (node.type !== "SECTION") {
+    throw new Error("Node '" + ref + "' is a " + node.type + ", not a SECTION");
+  }
+  return node;
+}
+
+function resizeSection(section: SectionNode, w?: number, h?: number) {
+  section.resizeWithoutConstraints(
+    w !== undefined ? w : section.width,
+    h !== undefined ? h : section.height
+  );
+}
+
 function resolveParent(
   op: OpData,
   tempIdMap: Map<string, SceneNode>
@@ -157,12 +254,34 @@ function resolveParent(
   return figma.currentPage;
 }
 
+function reportOpError(jobId: string, index: number, op: OpData, err: any) {
+  figma.ui.postMessage({
+    type: "job-error",
+    jobId: jobId,
+    error: "Op " + index + " (" + op.op + ", tempId=" + op.tempId + ")" +
+      (isFigJam() ? " in FigJam: " : ": ") + (err.message || err),
+  });
+}
+
 async function executeOps(
   jobId: string,
   ops: OpData[]
 ): Promise<void> {
   var tempIdMap = new Map<string, SceneNode>();
   var resultMap: Record<string, string> = {};
+
+  // Checked before the first op runs, so a wrong editor leaves nothing half-built.
+  if (!isFigJam()) {
+    for (var k = 0; k < ops.length; k++) {
+      if (FIGJAM_ONLY_OPS.indexOf(ops[k].op) !== -1) {
+        reportOpError(jobId, k, ops[k], new Error(
+          ops[k].op + " works only in FigJam, and this is a Figma design file. " +
+          "Nothing was changed. Open a FigJam board and run the plugin there."
+        ));
+        return;
+      }
+    }
+  }
 
   for (var i = 0; i < ops.length; i++) {
     var op = ops[i];
@@ -172,6 +291,7 @@ async function executeOps(
         if (!op.nodeId) throw new Error("UPDATE_NODE requires nodeId");
         var target = figma.getNodeById(op.nodeId);
         if (!target) throw new Error("Node '" + op.nodeId + "' not found");
+        if (isFigJam()) assertUpdateSupportedInFigJam(target, op);
 
         if (op.name !== undefined) target.name = op.name;
         if (op.x !== undefined && "x" in target) (target as any).x = op.x;
@@ -217,6 +337,8 @@ async function executeOps(
           textTarget2.fontName = { family: family2, style: style2 };
           if (op.fontSize) textTarget2.fontSize = op.fontSize;
         }
+        var sublayer = getTextSublayer(target);
+        if (sublayer) await applySublayerText(sublayer, op);
 
         resultMap[op.tempId] = target.id;
         continue;
@@ -243,10 +365,49 @@ async function executeOps(
           throw new Error("Node '" + op.nodeId + "' not found or cannot be duplicated");
         }
         var duplicate = (source as SceneNode).clone();
+        // clone() lands on the page; keep a copy made on a board inside the same section.
+        if (isFigJam() && source.parent && source.parent.type === "SECTION") {
+          source.parent.appendChild(duplicate);
+        }
         if (op.name !== undefined) duplicate.name = op.name;
         duplicate.x = op.x !== undefined ? op.x : (source as SceneNode).x + 40;
         duplicate.y = op.y !== undefined ? op.y : (source as SceneNode).y + 40;
         resultMap[op.tempId] = duplicate.id;
+        continue;
+      }
+
+      if (op.op === "RESIZE_SECTION") {
+        var resized = assertSection(getNodeOrThrow(op), op.nodeId);
+        resizeSection(resized, op.w, op.h);
+        resultMap[op.tempId] = resized.id;
+        continue;
+      }
+
+      if (op.op === "MOVE_TO_SECTION") {
+        var moved = getNodeOrThrow(op);
+        if (moved.type === "PAGE" || moved.type === "DOCUMENT") {
+          throw new Error("A " + moved.type + " cannot be moved into a section");
+        }
+        var section = op.parentNodeId
+          ? assertSection(figma.getNodeById(op.parentNodeId), op.parentNodeId)
+          : assertSection(tempIdMap.get(op.parentTempId || ""), op.parentTempId);
+        var movedNode = moved as SceneNode;
+        var from = movedNode.absoluteTransform;
+        var to = section.absoluteTransform;
+        section.appendChild(movedNode);
+        movedNode.x = op.x !== undefined ? op.x : from[0][2] - to[0][2];
+        movedNode.y = op.y !== undefined ? op.y : from[1][2] - to[1][2];
+        resultMap[op.tempId] = movedNode.id;
+        continue;
+      }
+
+      if (op.op === "SET_LOCKED") {
+        var lockTarget = getNodeOrThrow(op);
+        if (!("locked" in lockTarget)) {
+          throw new Error("A " + lockTarget.type + " node cannot be locked");
+        }
+        lockTarget.locked = op.locked === true;
+        resultMap[op.tempId] = lockTarget.id;
         continue;
       }
 
@@ -331,6 +492,42 @@ async function executeOps(
           break;
         }
 
+        case "CREATE_STICKY": {
+          var sticky = figma.createSticky();
+          if (op.isWideWidth !== undefined) sticky.isWideWidth = op.isWideWidth;
+          if (op.authorVisible !== undefined) sticky.authorVisible = op.authorVisible;
+          if (op.opacity !== undefined) sticky.opacity = op.opacity;
+          applyFills(sticky, op.fills);
+          await fillNewTextNode(sticky, op);
+          node = sticky;
+          break;
+        }
+
+        case "CREATE_SHAPE_WITH_TEXT": {
+          var shape = figma.createShapeWithText();
+          if (op.shapeType) shape.shapeType = op.shapeType;
+          if (op.w !== undefined || op.h !== undefined) {
+            shape.resize(
+              op.w !== undefined ? op.w : shape.width,
+              op.h !== undefined ? op.h : shape.height
+            );
+          }
+          if (op.opacity !== undefined) shape.opacity = op.opacity;
+          applyFills(shape, op.fills);
+          applyStroke(shape, op.stroke);
+          await fillNewTextNode(shape, op);
+          node = shape;
+          break;
+        }
+
+        case "CREATE_SECTION": {
+          var newSection = figma.createSection();
+          if (op.w !== undefined || op.h !== undefined) resizeSection(newSection, op.w, op.h);
+          applyFills(newSection, op.fills);
+          node = newSection;
+          break;
+        }
+
         default:
           throw new Error("Unknown op type: " + op.op);
       }
@@ -339,6 +536,10 @@ async function executeOps(
       node.x = op.x || 0;
       node.y = op.y || 0;
       parent.appendChild(node);
+      if (isFigJam() && parent.type === "SECTION") {
+        node.x = op.x || 0;
+        node.y = op.y || 0;
+      }
 
       // Apply layout sizing AFTER appendChild (Figma requires parent context)
       if (op.layoutSizingHorizontal || op.layoutSizingVertical) {
@@ -358,11 +559,7 @@ async function executeOps(
       tempIdMap.set(op.tempId, node);
       resultMap[op.tempId] = node.id;
     } catch (err: any) {
-      figma.ui.postMessage({
-        type: "job-error",
-        jobId: jobId,
-        error: "Op " + i + " (" + op.op + ", tempId=" + op.tempId + "): " + (err.message || err),
-      });
+      reportOpError(jobId, i, op, err);
       return;
     }
   }
@@ -423,6 +620,16 @@ function serializeNode(node: BaseNode, depth: number): any {
       data.fontFamily = fn.family;
       data.fontWeight = fn.style;
     }
+  }
+
+  if (isFigJam()) {
+    var sublayer = getTextSublayer(node);
+    if (sublayer) {
+      data.text = sublayer.characters;
+      if (typeof sublayer.fontSize === "number") data.fontSize = sublayer.fontSize;
+    }
+    if (node.type === "SHAPE_WITH_TEXT") data.shapeType = node.shapeType;
+    if ("locked" in node && node.locked) data.locked = true;
   }
 
   // Auto-layout info

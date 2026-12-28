@@ -1,6 +1,6 @@
 # Figma Companion MCP
 
-**Let an AI agent read, build, and edit your Figma file node by node.**
+**Let an AI agent read, build, and edit your Figma file or FigJam board node by node.**
 
 [English](README.md) · [Русский](README.ru.md)
 
@@ -9,6 +9,7 @@ Figma Companion MCP is a small local MCP server plus a Figma development plugin.
 <p align="center"><img src="docs/plugin-panel.png" width="320" alt="The plugin panel inside Figma, connected to the local server"></p>
 
 - **Builds from scratch:** frames with auto layout, rectangles, ellipses, text, image fills, shadows, strokes.
+- **Works on FigJam boards:** stickies, shapes with text, sections, locking.
 - **Edits what is there:** update, delete, or deep-clone any node by its Figma ID.
 - **Sees its own work:** reads the node tree and exports PNG screenshots of any node.
 - **Local and free:** no Figma API token, no Dev Mode seat, no rate limits. Nothing leaves your machine.
@@ -44,6 +45,7 @@ flowchart LR
 
 - Figma **Desktop** app only, with the target file open and the plugin panel open and connected. A closed panel means no one executes the queue.
 - The plugin works on the **current page** of the file that is in front. Switch pages in Figma, not in the agent.
+- The plugin runs in Figma design files and in FigJam. It does not run in Dev Mode: Figma does not allow `figjam` and `dev` in one manifest.
 - One plugin per server. Several open files with the plugin each connected to the same port will race for jobs.
 - A batch is applied in order and stops at the first failing op. Earlier ops stay on the canvas; read the tree before you retry.
 - At most 100 ops per batch. A job the plugin picked up but did not finish within 30 s is marked failed; finished jobs are kept for 5 minutes.
@@ -83,11 +85,11 @@ python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 The built plugin is committed in `plugin/dist/`, so you do not need Node to use it.
 
 1. Open **Figma Desktop** (the browser version cannot load development plugins).
-2. Open any design file, then **Menu → Plugins → Development → Import plugin from manifest…** and choose `plugin/manifest.json` from this repo.
+2. Open any design file or FigJam board, then **Menu → Plugins → Development → Import plugin from manifest…** and choose `plugin/manifest.json` from this repo.
 3. Run it: **Plugins → Development → Figma Companion MCP**.
 4. Keep **Server URL** as `http://localhost:8400`, paste your token, press **Connect**. The dot turns green once the server answers.
 
-The plugin is imported once; after that it is in the Development menu of every file. You only reopen the panel and press Connect.
+The plugin is imported once; after that it is in the Development menu of every design file and FigJam board. You only reopen the panel and press Connect.
 
 ---
 
@@ -229,10 +231,40 @@ Every op has `op` and a `tempId` unique within the batch. To nest, use `parentTe
 | `UPDATE_NODE` | `nodeId` (required) plus any property to change: `name`, `x`, `y`, `w`, `h`, `fills`, `imageBase64`, `opacity`, `cornerRadius`, `text`, `fontSize`, `fontFamily`, `fontWeight`, `layoutSizingHorizontal`, `layoutSizingVertical` … |
 | `DELETE_NODE` | `nodeId` (required) |
 | `DUPLICATE_NODE` | `nodeId` (required), optional `name`, `x`, `y`. Deep clone with all children; by default placed 40 px down and right. |
+| `CREATE_STICKY` (FigJam only) | `text`, `fills` (sticky color), `textFills`, `fontSize`, `fontFamily`, `fontWeight`, `opacity`, `isWideWidth`, `authorVisible`. The size is fixed by FigJam, so there is no `w`/`h`. |
+| `CREATE_SHAPE_WITH_TEXT` (FigJam only) | `shapeType` (default `SQUARE`; `ELLIPSE`, `ROUNDED_RECTANGLE`, `DIAMOND`, `SPEECH_BUBBLE` …), `w`, `h`, `text`, `fills`, `textFills`, `stroke`, `fontSize`, `fontFamily`, `fontWeight`, `opacity` |
+| `CREATE_SECTION` | `name` (shown as the title), `w`, `h` (up to 100 000), `fills` |
+| `RESIZE_SECTION` | `nodeId` (required), `w` and/or `h`. Children keep their size and position. |
+| `MOVE_TO_SECTION` | `nodeId` (required), the target section in `parentNodeId` or `parentTempId`, optional `x`, `y` inside the section. Without `x`/`y` the node stays where it is on the canvas. |
+| `SET_LOCKED` | `nodeId` and `locked` (both required) |
 
 Any created child of an auto-layout frame accepts `layoutSizingHorizontal` / `layoutSizingVertical` (`FIXED`/`HUG`/`FILL`). The full schema with limits lives in [`server/ops_schema.py`](server/ops_schema.py).
 
-Example: a card with a title and a button, in one batch.
+### FigJam
+
+The first seven ops in the table work in FigJam too. The differences:
+
+- `CREATE_STICKY` and `CREATE_SHAPE_WITH_TEXT` exist only in FigJam. In a design file a batch with either of them is rejected before anything is changed. The section and lock ops work in both editors.
+- `UPDATE_NODE` also changes the text and font of stickies, shapes and connectors. If a node type does not support a field (for example `w` on a sticky), the op fails and names the field.
+- `DUPLICATE_NODE` keeps the copy of a node in a section inside that section.
+- `read_node_tree` also returns the text of stickies, shapes and connectors, `shapeType`, and `locked`.
+
+The six section, sticky, shape and lock ops reject unknown fields. The three `CREATE_` ones also take the common `name`, `x`, `y` and a parent.
+
+```json
+[
+  { "op": "CREATE_SECTION", "tempId": "ideas", "name": "Ideas", "x": 0, "y": 0, "w": 1200, "h": 800 },
+  { "op": "CREATE_STICKY", "tempId": "s1", "parentTempId": "ideas", "x": 80, "y": 120,
+    "text": "Try a shorter demo", "fills": [{ "r": 1, "g": 0.85, "b": 0.4 }] },
+  { "op": "CREATE_SHAPE_WITH_TEXT", "tempId": "vote", "parentTempId": "ideas", "x": 400, "y": 120,
+    "shapeType": "ELLIPSE", "w": 220, "h": 220, "text": "Vote here" },
+  { "op": "MOVE_TO_SECTION", "tempId": "m1", "nodeId": "12:418", "parentTempId": "ideas" }
+]
+```
+
+### Design file example
+
+A card with a title and a button, in one batch.
 
 ```json
 [
@@ -285,7 +317,9 @@ Fork the repo, then:
 uv sync --extra dev
 uv run pytest            # server tests
 uv run ruff check server tests
-cd plugin && npm ci && npm run watch   # rebuilds dist/ on every change
+cd plugin && npm ci
+npm run build && npm test              # plugin tests on a mocked Figma API
+npm run watch                          # rebuilds dist/ on every change
 ```
 
 Figma picks up the rebuilt `dist/` the next time you run the plugin. Commit `plugin/dist` together with your source changes; CI checks that it matches.
@@ -303,7 +337,8 @@ server/
 plugin/
   src/code.ts     runs inside Figma: executes ops, reads the tree, exports PNGs
   src/ui.ts       plugin panel: polling, token, log
-  manifest.json   plugin ID, allowed network domains
+  manifest.json   plugin ID, editors, allowed network domains
+  test/           runs dist/code.js against a mocked Figma API
 tests/            pytest suite for schema, queue, and routes
 ```
 
@@ -312,7 +347,7 @@ To add a new operation, for example `CREATE_LINE`:
 1. Add a `CreateLineOp` model in `server/ops_schema.py` and register it in the `Op` union and `_OP_TYPE_MAP`.
 2. Handle `op.op === "CREATE_LINE"` in `executeOps` in `plugin/src/code.ts`.
 3. Describe it in the `enqueue_ops` docstring in `server/mcp_tools.py`, so the agent knows it exists.
-4. Add a schema test, rebuild the plugin, re-run it in Figma.
+4. Add a schema test and a plugin test, rebuild the plugin, re-run it in Figma.
 
 If you publish your own plugin build, change `"id"` and `"name"` in `plugin/manifest.json` so it does not clash with this one.
 
@@ -320,6 +355,6 @@ If you publish your own plugin build, change `"id"` and `"name"` in `plugin/mani
 
 ## Credits and license
 
-Started as a fork of [Chrismacolor/figma-mcp](https://github.com/Chrismacolor/figma-mcp) (MIT). This version adds image fills, `DUPLICATE_NODE`, larger canvas coordinates, HTTP endpoints for scripts, a shared `--http` mode with token-protected `/mcp`, and a clear error when the bridge port is taken.
+Started as a fork of [Chrismacolor/figma-mcp](https://github.com/Chrismacolor/figma-mcp) (MIT). This version adds FigJam support, image fills, `DUPLICATE_NODE`, larger canvas coordinates, HTTP endpoints for scripts, a shared `--http` mode with token-protected `/mcp`, and a clear error when the bridge port is taken.
 
 MIT, see [LICENSE](LICENSE).
