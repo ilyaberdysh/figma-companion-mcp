@@ -1,6 +1,6 @@
 # Figma Companion MCP
 
-**ИИ-агент читает, собирает и правит ваш Figma-файл по одной ноде.**
+**ИИ-агент читает, собирает и правит ваш Figma-файл или доску FigJam по одной ноде.**
 
 [English](README.md) · [Русский](README.ru.md)
 
@@ -9,6 +9,7 @@ Figma Companion MCP — это небольшой локальный MCP-сер�
 <p align="center"><img src="docs/plugin-panel.png" width="320" alt="Панель плагина в Figma, подключённая к локальному серверу"></p>
 
 - **Собирает с нуля:** фреймы с auto layout, прямоугольники, эллипсы, текст, картинки в заливке, тени, обводки.
+- **Работает на досках FigJam:** стикеры, фигуры с текстом, секции, блокировка нод.
 - **Правит готовое:** меняет, удаляет и клонирует любую ноду по её ID в Figma.
 - **Видит результат:** читает дерево нод и снимает PNG любой ноды.
 - **Локально и бесплатно:** не нужен ни токен Figma API, ни место в Dev Mode, лимитов нет. Данные не покидают ваш компьютер.
@@ -44,6 +45,7 @@ flowchart LR
 
 - Работает только **Figma Desktop**: нужный файл открыт, панель плагина открыта и подключена. Если панель закрыта, очередь никто не выполняет.
 - Плагин работает с **текущей страницей** файла, который сейчас на переднем плане. Страницы переключайте в Figma, а не через агента.
+- Плагин работает в дизайн-файлах Figma и в FigJam. В Dev Mode он не запускается: Figma не разрешает указывать `figjam` и `dev` в одном манифесте.
 - Один плагин на один сервер. Если плагин подключён в нескольких открытых файлах к одному порту, они будут перехватывать задачи друг у друга.
 - Пачка выполняется по порядку и останавливается на первой ошибке. Предыдущие операции остаются на холсте: прочитайте дерево, прежде чем повторять.
 - В пачке не больше 100 операций. Если плагин взял задачу и не закончил её за 30 с, она помечается как упавшая. Завершённые задачи хранятся 5 минут.
@@ -83,11 +85,11 @@ python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 Собранный плагин уже лежит в `plugin/dist/`, Node для работы не нужен.
 
 1. Откройте **Figma Desktop** (браузерная версия не умеет загружать плагины в режиме разработки).
-2. Откройте любой файл, затем **Menu → Plugins → Development → Import plugin from manifest…** и выберите `plugin/manifest.json` из репозитория.
+2. Откройте любой дизайн-файл или доску FigJam, затем **Menu → Plugins → Development → Import plugin from manifest…** и выберите `plugin/manifest.json` из репозитория.
 3. Запустите: **Plugins → Development → Figma Companion MCP**.
 4. Оставьте **Server URL** `http://localhost:8400`, вставьте токен и нажмите **Connect**. Точка станет зелёной, когда сервер ответит.
 
-Импорт делается один раз, после этого плагин есть в меню Development в любом файле. Дальше нужно только открыть панель и нажать Connect.
+Импорт делается один раз, после этого плагин есть в меню Development в любом дизайн-файле и на любой доске FigJam. Дальше нужно только открыть панель и нажать Connect.
 
 ---
 
@@ -229,10 +231,40 @@ http_headers = { Authorization = "Bearer your-token" }
 | `UPDATE_NODE` | `nodeId` (обязательно) и любые свойства для изменения: `name`, `x`, `y`, `w`, `h`, `fills`, `imageBase64`, `opacity`, `cornerRadius`, `text`, `fontSize`, `fontFamily`, `fontWeight`, `layoutSizingHorizontal`, `layoutSizingVertical` … |
 | `DELETE_NODE` | `nodeId` (обязательно) |
 | `DUPLICATE_NODE` | `nodeId` (обязательно), по желанию `name`, `x`, `y`. Глубокая копия со всеми детьми, по умолчанию сдвинута на 40 px вправо и вниз. |
+| `CREATE_STICKY` (только FigJam) | `text`, `fills` (цвет стикера), `textFills`, `fontSize`, `fontFamily`, `fontWeight`, `opacity`, `isWideWidth`, `authorVisible`. Размер стикера задаёт FigJam, поэтому `w`/`h` нет. |
+| `CREATE_SHAPE_WITH_TEXT` (только FigJam) | `shapeType` (по умолчанию `SQUARE`; `ELLIPSE`, `ROUNDED_RECTANGLE`, `DIAMOND`, `SPEECH_BUBBLE` …), `w`, `h`, `text`, `fills`, `textFills`, `stroke`, `fontSize`, `fontFamily`, `fontWeight`, `opacity` |
+| `CREATE_SECTION` | `name` (виден как заголовок), `w`, `h` (до 100 000), `fills` |
+| `RESIZE_SECTION` | `nodeId` (обязательно), `w` и/или `h`. Размер и положение детей не меняются. |
+| `MOVE_TO_SECTION` | `nodeId` (обязательно), секция в `parentNodeId` или `parentTempId`, по желанию `x`, `y` внутри секции. Без `x`/`y` нода остаётся на том же месте холста. |
+| `SET_LOCKED` | `nodeId` и `locked` (оба обязательны) |
 
 Любая создаваемая нода внутри фрейма с auto layout принимает `layoutSizingHorizontal` / `layoutSizingVertical` (`FIXED`/`HUG`/`FILL`). Полная схема с ограничениями — в [`server/ops_schema.py`](server/ops_schema.py).
 
-Пример: карточка с заголовком и кнопкой одной пачкой.
+### FigJam
+
+Первые семь операций из таблицы работают и в FigJam. Отличия:
+
+- `CREATE_STICKY` и `CREATE_SHAPE_WITH_TEXT` есть только в FigJam. В дизайн-файле пачка с любой из них отклоняется целиком, до первого изменения. Операции с секциями и блокировкой работают в обоих редакторах.
+- `UPDATE_NODE` меняет ещё и текст со шрифтом у стикеров, фигур и коннекторов. Если тип ноды не поддерживает поле (например, `w` у стикера), операция падает с ошибкой, где это поле названо.
+- `DUPLICATE_NODE` оставляет копию ноды из секции в той же секции.
+- `read_node_tree` возвращает ещё текст стикеров, фигур и коннекторов, `shapeType` и `locked`.
+
+Шесть операций для секций, стикеров, фигур и блокировки отклоняют неизвестные поля. Три операции `CREATE_` из них принимают ещё общие `name`, `x`, `y` и родителя.
+
+```json
+[
+  { "op": "CREATE_SECTION", "tempId": "ideas", "name": "Идеи", "x": 0, "y": 0, "w": 1200, "h": 800 },
+  { "op": "CREATE_STICKY", "tempId": "s1", "parentTempId": "ideas", "x": 80, "y": 120,
+    "text": "Сделать демо короче", "fills": [{ "r": 1, "g": 0.85, "b": 0.4 }] },
+  { "op": "CREATE_SHAPE_WITH_TEXT", "tempId": "vote", "parentTempId": "ideas", "x": 400, "y": 120,
+    "shapeType": "ELLIPSE", "w": 220, "h": 220, "text": "Голосуем здесь" },
+  { "op": "MOVE_TO_SECTION", "tempId": "m1", "nodeId": "12:418", "parentTempId": "ideas" }
+]
+```
+
+### Пример для дизайн-файла
+
+Карточка с заголовком и кнопкой одной пачкой.
 
 ```json
 [
@@ -285,7 +317,9 @@ http_headers = { Authorization = "Bearer your-token" }
 uv sync --extra dev
 uv run pytest            # тесты сервера
 uv run ruff check server tests
-cd plugin && npm ci && npm run watch   # пересобирает dist/ при каждом изменении
+cd plugin && npm ci
+npm run build && npm test              # тесты плагина на моке Figma API
+npm run watch                          # пересобирает dist/ при каждом изменении
 ```
 
 Figma подхватит новый `dist/` при следующем запуске плагина. Коммитьте `plugin/dist` вместе с исходниками: CI проверяет, что сборка совпадает.
@@ -303,7 +337,8 @@ server/
 plugin/
   src/code.ts     работает внутри Figma: выполняет операции, читает дерево, снимает PNG
   src/ui.ts       панель плагина: опрос, токен, лог
-  manifest.json   ID плагина и разрешённые сетевые адреса
+  manifest.json   ID плагина, редакторы и разрешённые сетевые адреса
+  test/           прогоняет dist/code.js на моке Figma API
 tests/            pytest: схема, очередь, эндпоинты
 ```
 
@@ -312,7 +347,7 @@ tests/            pytest: схема, очередь, эндпоинты
 1. Опишите модель `CreateLineOp` в `server/ops_schema.py` и добавьте её в `Op` и `_OP_TYPE_MAP`.
 2. Обработайте `op.op === "CREATE_LINE"` в `executeOps` в `plugin/src/code.ts`.
 3. Упомяните операцию в описании `enqueue_ops` в `server/mcp_tools.py`, чтобы агент о ней знал.
-4. Добавьте тест схемы, пересоберите плагин и перезапустите его в Figma.
+4. Добавьте тест схемы и тест плагина, пересоберите плагин и перезапустите его в Figma.
 
 Если публикуете свою сборку плагина, поменяйте `"id"` и `"name"` в `plugin/manifest.json`, чтобы она не конфликтовала с этой.
 
@@ -320,6 +355,6 @@ tests/            pytest: схема, очередь, эндпоинты
 
 ## Авторы и лицензия
 
-Проект начинался как форк [Chrismacolor/figma-mcp](https://github.com/Chrismacolor/figma-mcp) (MIT). В этой версии добавлены картинки в заливке, `DUPLICATE_NODE`, расширенный диапазон координат, HTTP-эндпоинты для скриптов, общий режим `--http` с защищённым токеном `/mcp` и понятная ошибка, когда порт моста занят.
+Проект начинался как форк [Chrismacolor/figma-mcp](https://github.com/Chrismacolor/figma-mcp) (MIT). В этой версии добавлены поддержка FigJam, картинки в заливке, `DUPLICATE_NODE`, расширенный диапазон координат, HTTP-эндпоинты для скриптов, общий режим `--http` с защищённым токеном `/mcp` и понятная ошибка, когда порт моста занят.
 
 MIT, см. [LICENSE](LICENSE).

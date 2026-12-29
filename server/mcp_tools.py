@@ -20,7 +20,9 @@ def register_tools(mcp, queue: JobQueue) -> None:
 
     @mcp.tool()
     async def enqueue_ops(ops: list[dict]) -> str:
-        """Enqueue a batch of Figma design operations for the plugin to execute.
+        """Enqueue a batch of canvas operations for the plugin to execute.
+
+        Works in Figma design files and in FigJam boards, whichever file the plugin runs in.
 
         This is the core tool for creating and modifying designs on the live Figma canvas.
         Use this for building new layouts from scratch or making fine-grained edits to
@@ -30,7 +32,10 @@ def register_tools(mcp, queue: JobQueue) -> None:
         Each op must have an "op" field and a unique "tempId" string.
 
         Op types: CREATE_FRAME, CREATE_RECTANGLE, CREATE_ELLIPSE, CREATE_TEXT,
-                  UPDATE_NODE, DELETE_NODE, DUPLICATE_NODE.
+                  UPDATE_NODE, DELETE_NODE, DUPLICATE_NODE,
+                  CREATE_SECTION, RESIZE_SECTION, MOVE_TO_SECTION, SET_LOCKED.
+        FigJam only: CREATE_STICKY, CREATE_SHAPE_WITH_TEXT. In a design file a batch with
+                  either of them is rejected before anything is changed.
 
         Parent referencing (two options, use one per op):
         - "parentTempId": reference a tempId declared earlier IN THIS BATCH
@@ -61,7 +66,27 @@ def register_tools(mcp, queue: JobQueue) -> None:
                      layoutSizingHorizontal, layoutSizingVertical, etc.)
         DELETE_NODE fields: nodeId (required) — removes the node from the canvas.
         DUPLICATE_NODE fields: nodeId (required), plus optional name, x, y —
-                  deep-clones an existing node with its full child hierarchy.
+                  deep-clones an existing node with its full child hierarchy. In FigJam
+                  the copy of a node in a section stays in that section.
+
+        Board ops accept only the fields listed here; any other field is an error.
+        CREATE_STICKY fields: text, fills (sticky color), textFills, fontSize, fontFamily,
+                  fontWeight, opacity, isWideWidth, authorVisible, name, x, y, parent.
+                  A sticky has a fixed size: use isWideWidth, not w/h.
+        CREATE_SHAPE_WITH_TEXT fields: shapeType (default SQUARE; also ELLIPSE,
+                  ROUNDED_RECTANGLE, DIAMOND, TRIANGLE_UP, HEXAGON, STAR, ARROW_RIGHT,
+                  SPEECH_BUBBLE and others), w, h, text, fills, textFills, stroke, fontSize,
+                  fontFamily, fontWeight, opacity, name, x, y, parent.
+        CREATE_SECTION fields: name (shown as the title), x, y, w, h (up to 100000), fills,
+                  parent.
+        RESIZE_SECTION fields: nodeId (required), w and/or h. Children keep their size and
+                  position.
+        MOVE_TO_SECTION fields: nodeId (required), the target section as parentNodeId or
+                  parentTempId, optional x, y inside the section. Without x, y the node
+                  stays where it is on the canvas.
+        SET_LOCKED fields: nodeId (required), locked (required, true or false).
+        In FigJam, UPDATE_NODE also changes the text and font of stickies, shapes and
+                  connectors, and fails if the node type does not support a field.
 
         Returns the job ID. Use get_job_status to wait for the result.
         """
@@ -116,8 +141,9 @@ def register_tools(mcp, queue: JobQueue) -> None:
 
         Returns node tree with id, name, type, x, y, width, height, fills,
         opacity, cornerRadius, text content, fontSize, fontWeight, and children
-        up to the specified depth (default 3). Node IDs in the response can be
-        passed to UPDATE_NODE or DELETE_NODE operations in enqueue_ops.
+        up to the specified depth (default 3). In FigJam it also returns the text of
+        stickies, shapes and connectors, shapeType, and locked. Node IDs in the
+        response can be passed to UPDATE_NODE or DELETE_NODE operations in enqueue_ops.
 
         This reads the LIVE canvas state (including unsaved changes). For richer
         design context including variables, design tokens, and Code Connect
